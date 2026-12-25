@@ -1,45 +1,57 @@
 import "dotenv/config";
 import cors from "cors";
 import express from "express";
-import fs from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const dataDirectory = path.join(__dirname, "data");
-const expensesFile = path.join(dataDirectory, "expenses.json");
+import pg from "pg";
 
 const app = express();
-const port = process.env.PORT || 5000;
+const port = Number(process.env.PORT || 5000);
 const categories = ["Food", "Travel", "Shopping", "Bills", "Other"];
+const allowedOrigins = new Set([
+  "https://ajith050898.github.io",
+  "http://localhost:5173",
+  "http://localhost:5000"
+]);
+const { Pool } = pg;
 
-app.use(cors());
+if (!process.env.DATABASE_URL) {
+  throw new Error("DATABASE_URL must be set before starting the backend.");
+}
+
+if (!process.env.GEMINI_API_KEY) {
+  throw new Error("GEMINI_API_KEY must be set before starting the backend.");
+}
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: Number(process.env.PG_POOL_MAX || 10),
+  idleTimeoutMillis: 30_000,
+  connectionTimeoutMillis: 10_000
+});
+
+pool.on("error", (error) => {
+  console.error("Unexpected PostgreSQL pool error:", error.message);
+});
+
+app.use(cors({
+  origin(origin, callback) {
+    callback(null, !origin || allowedOrigins.has(origin));
+  }
+}));
 app.use(express.json());
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-// Creates the local data file the first time the server starts.
-async function ensureExpensesFile() {
-  await fs.mkdir(dataDirectory, { recursive: true });
-
-  try {
-    await fs.access(expensesFile);
-  } catch {
-    await fs.writeFile(expensesFile, "[]", "utf8");
-  }
-}
-
-async function readExpenses() {
-  await ensureExpensesFile();
-  const contents = await fs.readFile(expensesFile, "utf8");
-  return JSON.parse(contents || "[]");
-}
-
-async function writeExpenses(expenses) {
-  await ensureExpensesFile();
-  await fs.writeFile(expensesFile, JSON.stringify(expenses, null, 2), "utf8");
+async function initializeDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS expenses (
+      id TEXT PRIMARY KEY,
+      amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+      category TEXT NOT NULL,
+      description TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
 }
 
 function normalizeCategory(category) {
@@ -57,7 +69,6 @@ async function addExpense({ amount, category, description }) {
     return { success: false, error: "Amount must be a positive number." };
   }
 
-  const expenses = await readExpenses();
   const expense = {
     id: `exp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     amount: Math.round(numericAmount * 100) / 100,
@@ -66,57 +77,72 @@ async function addExpense({ amount, category, description }) {
     date: new Date().toISOString()
   };
 
-  expenses.unshift(expense);
-  await writeExpenses(expenses);
+  const result = await pool.query(
+    `INSERT INTO expenses (id, amount, category, description, created_at)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, amount, category, description, created_at AS date`,
+    [expense.id, expense.amount, expense.category, expense.description, expense.date]
+  );
 
-  return { success: true, expense };
+  return { success: true, expense: toExpense(result.rows[0]) };
 }
 
 async function getExpenses({ category }) {
-  const expenses = await readExpenses();
-
-  if (!category) {
-    return { expenses };
-  }
-
-  const normalizedCategory = normalizeCategory(category);
-  return {
-    expenses: expenses.filter((expense) => expense.category === normalizedCategory)
-  };
+  const result = category
+    ? await pool.query(
+      `SELECT id, amount, category, description, created_at AS date
+       FROM expenses WHERE category = $1 ORDER BY created_at DESC, id DESC`,
+      [normalizeCategory(category)]
+    )
+    : await pool.query(
+      `SELECT id, amount, category, description, created_at AS date
+       FROM expenses ORDER BY created_at DESC, id DESC`
+    );
+  return { expenses: result.rows.map(toExpense) };
 }
 
 async function getBudgetSummary() {
-  const expenses = await readExpenses();
   const breakdown = Object.fromEntries(categories.map((category) => [category, 0]));
+  const result = await pool.query(`
+    SELECT category, COALESCE(SUM(amount), 0)::NUMERIC(12, 2) AS total,
+           COUNT(*)::INTEGER AS count
+    FROM expenses
+    GROUP BY category
+  `);
+  let totalSpent = 0;
+  let expenseCount = 0;
 
-  for (const expense of expenses) {
-    breakdown[expense.category] =
-      (breakdown[expense.category] || 0) + Number(expense.amount);
-  }
-
-  for (const category of categories) {
-    breakdown[category] = Math.round(breakdown[category] * 100) / 100;
+  for (const row of result.rows) {
+    const amount = Number(row.total);
+    breakdown[row.category] = Math.round(amount * 100) / 100;
+    totalSpent += amount;
+    expenseCount += Number(row.count);
   }
 
   return {
-    totalSpent: Math.round(
-      expenses.reduce((total, expense) => total + Number(expense.amount), 0) * 100
-    ) / 100,
-    expenseCount: expenses.length,
+    totalSpent: Math.round(totalSpent * 100) / 100,
+    expenseCount,
     breakdown
   };
 }
 
 async function deleteExpense({ id }) {
-  const expenses = await readExpenses();
-  const remainingExpenses = expenses.filter((expense) => expense.id !== id);
-
-  if (remainingExpenses.length === expenses.length) {
+  const result = await pool.query("DELETE FROM expenses WHERE id = $1 RETURNING id", [id]);
+  if (result.rowCount === 0) {
     return { success: false, error: `No expense was found with ID ${id}.` };
   }
 
-  await writeExpenses(remainingExpenses);
   return { success: true, deletedId: id };
+}
+
+function toExpense(row) {
+  return {
+    id: row.id,
+    amount: Number(row.amount),
+    category: row.category,
+    description: row.description,
+    date: new Date(row.date).toISOString()
+  };
 }
 
 const toolHandlers = {
@@ -167,6 +193,16 @@ const functionDeclarations = [
     }
   }
 ];
+
+app.get("/healthz", async (_req, res) => {
+  try {
+    await pool.query("SELECT 1");
+    res.json({ status: "ok" });
+  } catch (error) {
+    console.error("Health check database error:", error.message);
+    res.status(503).json({ status: "unavailable" });
+  }
+});
 
 app.post("/api/chat", async (req, res) => {
   try {
@@ -263,13 +299,34 @@ app.get("/api/expenses", async (_req, res) => {
   }
 });
 
-ensureExpensesFile()
-  .then(() => {
-    app.listen(port, () => {
-      console.log(`Expense agent backend running at http://localhost:${port}`);
-    });
-  })
-  .catch((error) => {
-    console.error("Could not initialize expense storage:", error);
-    process.exit(1);
+app.use((error, _req, res, _next) => {
+  console.error("Request error:", error.message);
+  if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
+    return res.status(400).json({ error: "Request body must contain valid JSON." });
+  }
+  return res.status(500).json({ error: "The backend could not complete the request." });
+});
+
+async function startServer() {
+  await initializeDatabase();
+  const server = app.listen(port, "0.0.0.0", () => {
+    console.log(`Expense agent backend listening on port ${port}`);
   });
+
+  async function shutdown(signal) {
+    console.log(`${signal} received; closing server and database pool.`);
+    server.close(async () => {
+      await pool.end();
+      process.exit(0);
+    });
+  }
+
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+}
+
+startServer().catch(async (error) => {
+  console.error("Could not start backend:", error.message);
+  await pool.end();
+  process.exit(1);
+});

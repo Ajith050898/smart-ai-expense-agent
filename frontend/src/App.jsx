@@ -24,6 +24,7 @@ function App() {
   const [input, setInput] = useState("");
   const [isThinking, setIsThinking] = useState(false);
   const [dashboardError, setDashboardError] = useState("");
+  const [dashboardLoading, setDashboardLoading] = useState(true);
   const [activeNav, setActiveNav] = useState("Chat Agent");
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -55,9 +56,10 @@ function App() {
   }, [categoryRows, total]);
 
   async function refreshDashboard() {
+    setDashboardLoading(true);
     try {
       const response = await fetch(`${API_URL}/expenses`);
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || "Could not load expenses.");
       const nextExpenses = data.expenses || [];
       setExpenses(nextExpenses);
@@ -65,8 +67,10 @@ function App() {
       setDashboardError("");
       return nextExpenses;
     } catch (error) {
-      setDashboardError(error.message || "Could not reach the expense service.");
+      setDashboardError(error.message || "Could not reach the expense service. Check your connection and try again.");
       return [];
+    } finally {
+      setDashboardLoading(false);
     }
   }
 
@@ -106,7 +110,7 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ messages: conversation })
       });
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.reply || "The agent returned an error.");
       const refreshedExpenses = await refreshDashboard();
       setMessages((current) => [...current, {
@@ -193,6 +197,7 @@ function App() {
               <CategoryBreakdownCard categoryRows={categoryRows} total={total} donutGradient={donutGradient} />
               <RecentExpensesCard
                 error={dashboardError}
+                isLoading={dashboardLoading}
                 expenses={expenses}
                 total={total}
                 onRefresh={refreshDashboard}
