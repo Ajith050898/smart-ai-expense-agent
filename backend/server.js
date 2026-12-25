@@ -287,8 +287,8 @@ app.post("/api/chat", async (req, res) => {
 
 app.get("/api/expenses", async (_req, res) => {
   try {
-    const [expenses, summary] = await Promise.all([
-      readExpenses(),
+    const [{ expenses }, summary] = await Promise.all([
+      getExpenses({}),
       getBudgetSummary()
     ]);
 
